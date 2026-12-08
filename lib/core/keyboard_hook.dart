@@ -31,6 +31,10 @@ class KeyboardHookService {
   bool hotkeyEnabled = true;
   bool _hotkeyDown = false;
 
+  /// 窗口是否可见。隐藏时跳过打字键扫描（巡逻只在可见时有意义），
+  /// 热键检测不受影响，保证 Ctrl+Alt+P 仍能唤出宠物。
+  bool isVisible = true;
+
   /// 当前是否正在打字（距最后一次按键 < 1.5 秒）。
   bool get isTyping =>
       DateTime.now().difference(_lastKeyTime).inMilliseconds < 1500;
@@ -58,6 +62,9 @@ class KeyboardHookService {
 
     // 检测常用键码：字母、数字、空格、功能键、常见标点（约 53 个码）。
     // 排除修饰键、NumLock、ScrollLock、音量键等，避免误触发巡逻。
+    // 隐藏时整段跳过（每秒省 ~530 次 FFI），热键检测不受影响。
+    if (!isVisible) return;
+
     // VK_SPACE=0x20, VK_0..VK_9=0x30..0x39, VK_A..VK_Z=0x41..0x5A,
     // VK_F1..VK_F12=0x70..0x7B, 标点 VK_OEM_*=0xBA,0xBB..0xC0,0xDB..0xDE
     for (final vk in _typableVks) {

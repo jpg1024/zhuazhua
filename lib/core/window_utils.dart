@@ -1,4 +1,4 @@
-import 'dart:ffi';
+import 'dart:ffi' hide Size;
 import 'dart:io';
 import 'dart:ui';
 
@@ -78,6 +78,27 @@ class WindowUtils {
       int Function(int, Pointer<Utf16>)>('RegDeleteValueW');
   late final _regCloseKey = _advapi32!.lookupFunction<
       Int32 Function(IntPtr), int Function(int)>('RegCloseKey');
+
+  /// 把窗口左上角坐标钳制到其中心所在（或最近）显示器的工作区内；
+  /// 窗口完全在工作区外时回退到该工作区右下角。非 Windows 或查询失败原样返回。
+  /// 启动恢复历史坐标与关闭设置页归位共用（防拔副屏/改分辨率后宠物失踪）。
+  Offset clampWindowPosition(Offset pos, Size size) {
+    if (!Platform.isWindows) return pos;
+    final center = Offset(pos.dx + size.width / 2, pos.dy + size.height / 2);
+    final area = workAreaForPoint(center);
+    if (area == null) return pos;
+    var x = pos.dx;
+    var y = pos.dy;
+    if (x + size.width <= area.left ||
+        x >= area.right ||
+        y + size.height <= area.top ||
+        y >= area.bottom) {
+      x = area.right - size.width;
+      y = area.bottom - size.height;
+    }
+    return Offset(x.clamp(area.left, area.right - size.width),
+        y.clamp(area.top, area.bottom - size.height));
+  }
 
   /// 包含（或最接近）[point] 的显示器工作区（不含任务栏），失败返回 null。
   /// 多屏环境下必须用这个方法：SystemParametersInfoW(SPI_GETWORKAREA) 只返回主屏。
