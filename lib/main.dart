@@ -13,6 +13,7 @@ import 'core/click_through.dart';
 import 'core/config.dart';
 import 'core/constants.dart';
 import 'core/keyboard_hook.dart';
+import 'core/single_instance.dart';
 import 'core/window_utils.dart';
 import 'growth/growth_service.dart';
 import 'pet/pet_controller.dart';
@@ -49,6 +50,9 @@ Future<void> main() async {
 }
 
 Future<void> _run() async {
+  // 单实例保护：已有实例在跑时立即退出进程。必须 exit(0) 而非 return——
+  // Dart main 返回后原生消息循环仍会驻留，进程不会结束（会出现双开幽灵进程）。
+  if (!SingleInstance.acquire()) exit(0);
   WidgetsFlutterBinding.ensureInitialized();
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
@@ -84,29 +88,13 @@ Future<void> _run() async {
     await windowManager.setResizable(false);
     await acrylic.Window.setEffect(effect: acrylic.WindowEffect.transparent);
     if (appConfig.windowX != null && appConfig.windowY != null) {
-      // 钳制到保存位置所在（或最近的）显示器工作区内，无交集时回退右下角
-      // （防止拔副屏后宠物永久失踪）。多屏下按窗口中心找最近的显示器。
-      var x = appConfig.windowX!;
-      var y = appConfig.windowY!;
-      final center = Offset(x + kPetWindowSize.width / 2,
-          y + kPetWindowSize.height / 2);
-      final area = WindowUtils.instance.workAreaForPoint(center);
-      if (area != null) {
-        // 窗口完全在工作区外时回退
-        if (x + kPetWindowSize.width <= area.left ||
-            x >= area.right ||
-            y + kPetWindowSize.height <= area.top ||
-            y >= area.bottom) {
-          x = area.right - kPetWindowSize.width;
-          y = area.bottom - kPetWindowSize.height;
-        }
-        x = x.clamp(area.left, area.right - kPetWindowSize.width);
-        y = y.clamp(area.top, area.bottom - kPetWindowSize.height);
-      }
-      await windowManager.setPosition(Offset(x, y));
+      // 钳制到所在显示器工作区内（防拔副屏/改分辨率后宠物失踪）
+      final clamped = WindowUtils.instance.clampWindowPosition(
+          Offset(appConfig.windowX!, appConfig.windowY!), kPetWindowSize);
+      await windowManager.setPosition(clamped);
       // 更新配置中的位置，避免下次启动仍用旧坐标
-      appConfig.windowX = x;
-      appConfig.windowY = y;
+      appConfig.windowX = clamped.dx;
+      appConfig.windowY = clamped.dy;
       appConfig.save();
     } else {
       await windowManager.setAlignment(Alignment.bottomRight);
@@ -225,7 +213,10 @@ class _AppShellState extends State<AppShell>
     }
     // 同步 TickerMode：隐藏时暂停全部动画，省 CPU
     // 同步 ClickThroughService：隐藏时跳过 100ms 光标轮询
+    // 同步 KeyboardHookService：隐藏时跳过 53 键打字扫描（巡逻无意义），
+    //   但保留 Ctrl+Alt+P 热键轮询，否则无法再唤出宠物
     ClickThroughService.instance.isVisible = !_visible;
+    KeyboardHookService.instance.isVisible = !_visible;
     setState(() => _visible = !_visible);
   }
 
@@ -304,7 +295,10 @@ class _AppShellState extends State<AppShell>
     setState(() => mode = AppMode.pet);
     await windowManager.setSize(kPetWindowSize);
     if (appConfig.windowX != null && appConfig.windowY != null) {
-      await windowManager.setPosition(Offset(appConfig.windowX!, appConfig.windowY!));
+      // 与启动恢复同一套钳制：设置页期间可能改了分辨率/拔了副屏
+      final clamped = WindowUtils.instance.clampWindowPosition(
+          Offset(appConfig.windowX!, appConfig.windowY!), kPetWindowSize);
+      await windowManager.setPosition(clamped);
     } else {
       await windowManager.setAlignment(Alignment.bottomRight);
     }

@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../ai/ai_client.dart';
@@ -8,6 +9,7 @@ import '../core/animals.dart';
 import '../core/config.dart';
 import '../core/fa_icons.dart';
 import '../core/keyboard_hook.dart';
+import '../core/single_instance.dart';
 import '../core/url_safety.dart';
 import '../core/window_utils.dart';
 import '../growth/growth_service.dart';
@@ -159,6 +161,12 @@ class _SettingsPageState extends State<SettingsPage> {
     // exit(0) 不会走 dispose，重启前强制落盘成长与任务数据（flush 绕过节流）
     widget.pet.growth.flush();
     widget.pet.daily.flush();
+    // 销毁托盘图标，否则 exit(0) 后托盘残留幽灵图标（鼠标划过才消失）
+    try {
+      await trayManager.destroy();
+    } catch (_) {}
+    // 释放单实例互斥体，让新进程能立即抢到（旧进程随即退出）
+    SingleInstance.release();
     try {
       await Process.start(Platform.resolvedExecutable, [], mode: ProcessStartMode.detached);
     } catch (e) {
