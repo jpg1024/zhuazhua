@@ -154,10 +154,11 @@ class PetController extends ChangeNotifier {
     // 已经在巡逻或睡眠中则不处理
     if (state == PetState.patrol || state == PetState.sleep) return;
 
-    // 防抖：300ms 后确认仍在打字才启动巡逻
+    // 防抖：300ms 后确认仍在打字才启动巡逻；归位后 2 秒冷却期内不再触发
     _patrolDebounce?.cancel();
     _patrolStopTimer?.cancel();
     _patrolDebounce = Timer(const Duration(milliseconds: 300), () {
+      if (DateTime.now().difference(_lastPatrolReturn).inSeconds < 2) return;
       if (KeyboardHookService.instance.isTyping && state != PetState.patrol) {
         _startPatrol();
       }
@@ -202,11 +203,13 @@ class PetController extends ChangeNotifier {
     }
   }
 
-  /// 巡逻结束归位后调用（由 UI 层动画完成时触发）
+  /// 巡逻结束归位后调用（由 UI 层动画完成时触发）。
+  /// 记录归位时刻，[_onTypingDetected] 的防抖据此实现 2 秒冷却，
+  /// 避免刚归位又被立即触发（旧实现用一个空 Timer 表达冷却，语义不清）。
+  DateTime _lastPatrolReturn = DateTime.fromMillisecondsSinceEpoch(0);
+
   void onPatrolReturned() {
-    // 归位完成，2 秒内不再触发
-    _patrolStopTimer?.cancel();
-    _patrolStopTimer = Timer(const Duration(seconds: 2), () {});
+    _lastPatrolReturn = DateTime.now();
   }
 
   // ── 随机小动作 ───────────────────────────────────────────────────────────
@@ -313,6 +316,7 @@ class PetController extends ChangeNotifier {
 
   void _startPomodoro() {
     pomoPhase = PomoPhase.focus;
+    _pomoEnd = DateTime.now().add(const Duration(seconds: pomoFocusSeconds));
     pomoRemaining.value = pomoFocusSeconds;
     showBubble('开始专注！🍅 25 分钟后叫你休息', seconds: 5);
     _pomoTimer?.cancel();
@@ -322,6 +326,7 @@ class PetController extends ChangeNotifier {
 
   void _stopPomodoro() {
     pomoPhase = PomoPhase.none;
+    _pomoEnd = null;
     pomoRemaining.value = 0;
     _pomoTimer?.cancel();
     _pomoTimer = null;
@@ -329,19 +334,28 @@ class PetController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 当前阶段的绝对结束时刻。tick 用它计算剩余秒数，而不是逐秒递减：
+  /// Timer.periodic 有精度漂移（25 分钟可累积数秒），系统睡眠唤醒后更明显。
+  DateTime? _pomoEnd;
+
   void _pomoTick() {
-    pomoRemaining.value--;
-    if (pomoRemaining.value > 0) {
+    final end = _pomoEnd;
+    if (end == null) return;
+    final remaining = end.difference(DateTime.now()).inSeconds;
+    if (remaining > 0) {
+      pomoRemaining.value = remaining;
       return; // 每秒跳变只走 ValueNotifier，不通知整个 ChangeNotifier
     }
     if (pomoPhase == PomoPhase.focus) {
       pomoPhase = PomoPhase.breakTime;
+      _pomoEnd = DateTime.now().add(const Duration(seconds: pomoBreakSeconds));
       pomoRemaining.value = pomoBreakSeconds;
       showBubble('专注结束！休息 5 分钟吧 ☕', seconds: 6);
       growth.addEvent('pomodoro', '完成一个专注时段');
       growth.save();
     } else {
       pomoPhase = PomoPhase.none;
+      _pomoEnd = null;
       _pomoTimer?.cancel();
       _pomoTimer = null;
       achievements.pomodoros++;

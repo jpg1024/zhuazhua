@@ -50,10 +50,18 @@ class _PetPageState extends State<PetPage> with TickerProviderStateMixin {
   // Patrol animation controllers
   late final AnimationController _patrolFade;
   late final AnimationController _patrolWave;
-  Timer? _patrolMoveTimer;
   Offset _patrolOrigin = Offset.zero;
   String _patrolPhase = 'idle'; // idle, entering, patrolling, exiting
   bool _patrolFlipX = false;
+
+  /// 巡逻流程代际号：每次 start/stop 自增。异步流程在每个 await 后比对它，
+  /// 发现自己已被更新的流程取代就立即退出，避免两条流程交错覆盖
+  /// `_patrolPhase` / 窗口位置（旧实现会让窗口停在 ±100px 偏移处不归位）。
+  int _patrolSeq = 0;
+
+  /// 巡逻位置更新节流：复用 `_patrolWave` 的 tick，但 setPosition 限到 ~30Hz
+  /// （wave 本身随刷新率 60fps，窗口移动无需这么密，也少一路常驻定时器）。
+  int _lastPatrolMoveMs = 0;
 
   bool _menuOpen = false;
   bool _hoverSpun = false;
@@ -89,6 +97,8 @@ class _PetPageState extends State<PetPage> with TickerProviderStateMixin {
         vsync: this,
         duration: Duration(
             milliseconds: c.animal.hasWings ? 5000 : 4000));
+    // 巡逻位移由 wave 的 tick 驱动（不再单开 33ms 定时器）
+    _patrolWave.addListener(_onPatrolWaveTick);
     c.addListener(_onState);
     final ct = ClickThroughService.instance;
     ct.hitRectProvider = _petHitRect;
@@ -149,7 +159,6 @@ class _PetPageState extends State<PetPage> with TickerProviderStateMixin {
   @override
   void dispose() {
     c.removeListener(_onState);
-    _patrolMoveTimer?.cancel();
     ClickThroughService.instance.stop();
     _breath.dispose();
     _bounce.dispose();
@@ -212,57 +221,76 @@ class _PetPageState extends State<PetPage> with TickerProviderStateMixin {
   // ── Patrol animation ─────────────────────────────────────────────────────
 
   Future<void> _startPatrolAnimation() async {
+    final seq = ++_patrolSeq;
     _patrolPhase = 'entering';
     _patrolOrigin = await windowManager.getPosition();
+    if (seq != _patrolSeq) return;
 
     // 1. 淡出
     await _patrolFadeOut();
+    if (seq != _patrolSeq) return;
 
     // 2. 根据方向瞬移窗口
     final dir = c.patrolActualDirection;
     _patrolFlipX = dir == 'left';
     final target = _patrolOrigin.translate(dir == 'left' ? 100 : -100, 0);
     await windowManager.setPosition(target);
+    if (seq != _patrolSeq) return;
 
     // 3. 淡入
     await _patrolFadeIn();
+    if (seq != _patrolSeq) return;
 
-    // 4. 开始巡逻移动 + 飞/跑波浪动画
+    // 4. 开始巡逻移动（位移由 _patrolWave 的 tick 驱动，节流到 ~30Hz）
     _patrolPhase = 'patrolling';
+    _lastPatrolMoveMs = 0;
     unawaited(_patrolWave.repeat(reverse: false));
-    _patrolMoveTimer = Timer.periodic(
-        const Duration(milliseconds: 33), (_) => _updatePatrolPosition());
   }
 
   Future<void> _stopPatrolAnimation() async {
+    final seq = ++_patrolSeq;
     _patrolPhase = 'exiting';
-    _patrolMoveTimer?.cancel();
     _patrolWave.stop();
 
     // 1. 淡出
     await _patrolFadeOut();
+    if (seq != _patrolSeq) return;
 
     // 2. 回到原位
     await windowManager.setPosition(_patrolOrigin);
+    if (seq != _patrolSeq) return;
 
     // 3. 淡入
     await _patrolFadeIn();
+    if (seq != _patrolSeq) return;
 
     _patrolPhase = 'idle';
     _patrolFlipX = false;
     c.onPatrolReturned();
   }
 
-  Future<void> _patrolFadeOut() {
-    return _patrolFade.forward(from: 0).orCancel.then((_) {});
+  Future<void> _patrolFadeOut() async {
+    try {
+      await _patrolFade.forward(from: 0).orCancel;
+    } on TickerCanceled {
+      // 被新的巡逻流程抢占；本流程随后由 seq 比对退出。
+    }
   }
 
-  Future<void> _patrolFadeIn() {
-    return _patrolFade.reverse(from: 1).orCancel.then((_) {});
+  Future<void> _patrolFadeIn() async {
+    try {
+      await _patrolFade.reverse(from: 1).orCancel;
+    } on TickerCanceled {
+      // 被新的巡逻流程抢占；本流程随后由 seq 比对退出。
+    }
   }
 
-  void _updatePatrolPosition() {
+  /// _patrolWave tick 回调：巡逻期间按 ~30Hz 平移窗口。
+  void _onPatrolWaveTick() {
     if (_patrolPhase != 'patrolling') return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs - _lastPatrolMoveMs < 33) return;
+    _lastPatrolMoveMs = nowMs;
     final t = _patrolWave.value;
     final dir = c.patrolActualDirection;
     // sin 曲线在 200px 范围内来回移动
@@ -272,7 +300,11 @@ class _PetPageState extends State<PetPage> with TickerProviderStateMixin {
     final actualDx = dir == 'left'
         ? 100 - sinVal * 100   // 100 → 0 → -100 → 0 → 100
         : -100 + sinVal * 100; // -100 → 0 → 100 → 0 → -100
-    windowManager.setPosition(_patrolOrigin.translate(actualDx, 0));
+    // fire-and-forget：setPosition 是 platform channel 调用，偶发失败不应打断
+    // 动画，也不能让异常冒泡进 zone（会被 crash.log 记为一次崩溃）。
+    unawaited(windowManager
+        .setPosition(_patrolOrigin.translate(actualDx, 0))
+        .catchError((_) {}));
   }
 
   Widget _buildMenu(AnimalInfo animal) {
@@ -686,20 +718,17 @@ class _PetVisual extends StatelessWidget {
       required this.sleeping,
       this.scale = 1.0});
 
-  // 皮肤文件存在性缓存：路径带时间戳，换肤即换 key，避免每帧同步 I/O
-  static final Map<String, bool> _fileExistsCache = {};
-  static bool _skinFileExists(String path) =>
-      _fileExistsCache.putIfAbsent(path, () => File(path).existsSync());
-
   @override
   Widget build(BuildContext context) {
     final dpr = MediaQuery.of(context).devicePixelRatio;
     final size = 96 * scale;
 
+    // 直接实时探测皮肤文件：_PetVisual 只在 controller/growth 通知时重建
+    // （非每帧），existsSync 开销可忽略；避免旧缓存指向已被删除的皮肤文件。
     Widget visual;
-    if (skin.modelPath != null && _skinFileExists(skin.modelPath!)) {
+    if (skin.modelPath != null && File(skin.modelPath!).existsSync()) {
       visual = ModelPetView(objPath: skin.modelPath!, size: size);
-    } else if (skin.imagePath != null && _skinFileExists(skin.imagePath!)) {
+    } else if (skin.imagePath != null && File(skin.imagePath!).existsSync()) {
       visual = Pseudo3DImage(path: skin.imagePath!, size: size);
     } else {
       visual = SizedBox(
