@@ -1,3 +1,4 @@
+// ignore_for_file: avoid_print
 import 'package:zoo_desktop_pet/core/config.dart';
 
 void main() {
